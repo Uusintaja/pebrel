@@ -1,0 +1,103 @@
+name: Build Windows Portable (Zero Host Pollution)
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target Windows architecture
+        required: true
+        type: choice
+        options: [x64, arm64]
+        default: x64
+      run_tests:
+        description: Run portable unit tests and architecture checks before building
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  RUST_TOOLCHAIN: "1.97.1"
+  PYTHONUTF8: "1"
+
+jobs:
+  build-windows-portable:
+    name: Build Windows ${{ inputs.architecture }} Portable ZIP
+    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply portable zero-host-pollution patch
+        shell: pwsh
+        run: |
+          # 跳过补丁中已存在于仓库的 workflow 文件本身，避免冲突
+          git apply --exclude='.github/workflows/build-windows-portable.yml' .github/patches/pebrel-portable-zero-host-pollution.patch
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check architecture and platform cfg budgets
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        run: |
+          python scripts/check_architecture.py
+          python scripts/check_platform_cfg.py
+
+      - name: Run portable-mode unit tests
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        run: |
+          cargo test --locked -p pebrel-settings
+          cargo test --locked -p pebrel --features gpui-shell --bin pebrel platform::credentials::portable::tests
+          cargo test --locked -p pebrel --features gpui-shell --bin pebrel platform::dirs::tests
+
+      - name: Prepare pinned Windows console runtime
+        shell: pwsh
+        run: |
+          ./scripts/prepare-windows-runtime.ps1 -Destination assets/windows/conhost -Architecture ${{ inputs.architecture }}
+
+      - name: Resolve package version
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
+          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build GPUI release binaries
+        shell: pwsh
+        run: |
+          ./scripts/build-windows-product.ps1 -Configuration release -TargetDirectory target
+
+      - name: Package Windows Portable ZIP
+        shell: pwsh
+        run: |
+          ./scripts/package-release.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -PackageBrand Pebrel `
+            -Architecture ${{ inputs.architecture }} `
+            -OutputDirectory dist `
+            -TargetDirectory target `
+            -SkipBuild `
+            -Force
+
+      - name: Upload Windows Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pebrel-v${{ steps.meta.outputs.version }}-portable-windows-${{ inputs.architecture }}
+          path: dist/Pebrel-v${{ steps.meta.outputs.version }}-windows-${{ inputs.architecture }}.zip
+          if-no-files-found: error
+          retention-days: 30
