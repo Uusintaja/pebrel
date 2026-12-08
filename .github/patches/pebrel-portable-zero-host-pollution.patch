@@ -266,6 +266,29 @@ index 364c13c..809e4b6 100644
          }
      }
  
+diff --git a/pebrel_app/src/display/command_completion.rs b/pebrel_app/src/display/command_completion.rs
+index 211d4cc..581d763 100644
+--- a/pebrel_app/src/display/command_completion.rs
++++ b/pebrel_app/src/display/command_completion.rs
+@@ -142,6 +142,18 @@ fn nebula_collect_commands() -> Vec<String> {
+ #[cfg(windows)]
+ fn nebula_powershell_commands() -> Vec<String> {
+     let mut command = std::process::Command::new("powershell");
++    if pebrel_settings::is_portable_mode() {
++        let probe_tmp = pebrel_settings::temp_dir();
++        let probe_local = probe_tmp.join("ps-probe-local");
++        let probe_roaming = probe_tmp.join("ps-probe-roaming");
++        let _ = std::fs::create_dir_all(&probe_local);
++        let _ = std::fs::create_dir_all(&probe_roaming);
++        command
++            .env("LOCALAPPDATA", &probe_local)
++            .env("APPDATA", &probe_roaming)
++            .env("TEMP", &probe_tmp)
++            .env("TMP", &probe_tmp);
++    }
+     command.args([
+         "-NoProfile",
+         "-NonInteractive",
 diff --git a/pebrel_app/src/display/ui/theme.rs b/pebrel_app/src/display/ui/theme.rs
 index f5024ef..4011129 100644
 --- a/pebrel_app/src/display/ui/theme.rs
@@ -629,10 +652,26 @@ index c83bc57..74e4850 100644
      variables: Vec<(std::ffi::OsString, std::ffi::OsString)>,
  ) -> Vec<(String, std::ffi::OsString)> {
 diff --git a/pebrel_app/src/platform/notifications.rs b/pebrel_app/src/platform/notifications.rs
-index 0f5ce96..2ad9496 100644
+index 0f5ce96..e0feb12 100644
 --- a/pebrel_app/src/platform/notifications.rs
 +++ b/pebrel_app/src/platform/notifications.rs
-@@ -271,6 +271,10 @@ mod win {
+@@ -182,7 +182,14 @@ pub fn notify_test() -> i32 {
+     println!("[1/2] Registering AUMID '{}' ...", win::AUMID);
+     match win::register_aumid() {
+         Ok(()) => {
+-            println!(r"      OK  (HKCU\Software\Classes\AppUserModelId\{})", win::AUMID);
++            if pebrel_settings::is_portable_mode() {
++                println!(
++                    r"      SKIPPED  (portable mode: HKCU\Software\Classes\AppUserModelId\{} not written)",
++                    win::AUMID
++                );
++            } else {
++                println!(r"      OK  (HKCU\Software\Classes\AppUserModelId\{})", win::AUMID);
++            }
+             match win::icon_path() {
+                 Some(path) => println!("      icon: {}", path.display()),
+                 None => println!("      icon: unavailable (banner will have no logo)"),
+@@ -271,6 +278,10 @@ mod win {
      }
  
      fn register_icon(variant: pebrel_settings::AppIconName) -> Result<(), String> {
@@ -943,6 +982,23 @@ index 9d459c3..5c6671d 100644
 +        let _ = std::fs::remove_dir_all(&root);
 +    }
  }
+diff --git a/pebrel_terminal/src/tty/windows/mod.rs b/pebrel_terminal/src/tty/windows/mod.rs
+index 2070cc2..0e1791c 100644
+--- a/pebrel_terminal/src/tty/windows/mod.rs
++++ b/pebrel_terminal/src/tty/windows/mod.rs
+@@ -704,6 +704,12 @@ function global:Convert-NebulaBareCd {
+ # yields when the shell has text after the cursor, including native inline
+ # predictions. Disabling Pebrel completion must not disable the shell's editor.
+ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
++    if ($env:PEBREL_CONFIG_DIR) {
++        try {
++            $psrlHistory = Join-Path $env:PEBREL_CONFIG_DIR 'psreadline_history.txt'
++            Set-PSReadLineOption -HistorySavePath $psrlHistory -ErrorAction SilentlyContinue
++        } catch {}
++    }
+     try {
+         # 不让 PowerShell 的 continuation prompt 回退成突兀的 `>>`，视觉上保持 Nebula 的单箭头。
+         # 35=Magenta：主题表里的提示符色（浅色=优雅紫 #8250df），与主提示符一致。
 diff --git a/scripts/package-release.ps1 b/scripts/package-release.ps1
 index ffdfb27..44a2906 100644
 --- a/scripts/package-release.ps1
