@@ -1,0 +1,969 @@
+diff --git a/.github/workflows/build-windows-portable.yml b/.github/workflows/build-windows-portable.yml
+new file mode 100644
+index 0000000..9240382
+--- /dev/null
++++ b/.github/workflows/build-windows-portable.yml
+@@ -0,0 +1,116 @@
++name: Build Windows Portable (Zero Host Pollution)
++
++on:
++  workflow_dispatch:
++    inputs:
++      architecture:
++        description: Target Windows architecture
++        required: true
++        type: choice
++        options:
++          - x64
++          - arm64
++        default: x64
++      run_tests:
++        description: Run portable unit tests and architecture checks before building
++        required: true
++        type: boolean
++        default: true
++
++permissions:
++  contents: read
++
++env:
++  CARGO_TERM_COLOR: always
++  RUST_BACKTRACE: "1"
++  RUST_TOOLCHAIN: "1.97.1"
++  PYTHONUTF8: "1"
++
++jobs:
++  build-windows-portable:
++    name: Build Windows ${{ inputs.architecture }} Portable ZIP
++    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
++    timeout-minutes: 90
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.13"
++
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          toolchain: ${{ env.RUST_TOOLCHAIN }}
++
++      - uses: Swatinem/rust-cache@v2
++        with:
++          cache-on-failure: true
++
++      - name: Check architecture and platform cfg budgets
++        if: ${{ inputs.run_tests }}
++        shell: pwsh
++        run: |
++          python scripts/check_architecture.py
++          python scripts/check_platform_cfg.py
++
++      - name: Run portable-mode unit tests
++        if: ${{ inputs.run_tests }}
++        shell: pwsh
++        run: |
++          cargo test --locked -p pebrel-settings
++          cargo test --locked -p pebrel --features gpui-shell --bin pebrel platform::credentials::portable::tests
++          cargo test --locked -p pebrel --features gpui-shell --bin pebrel platform::dirs::tests
++
++      - name: Prepare pinned Windows console runtime
++        shell: pwsh
++        run: |
++          ./scripts/prepare-windows-runtime.ps1 -Destination assets/windows/conhost -Architecture ${{ inputs.architecture }}
++
++      - name: Resolve package version
++        id: meta
++        shell: pwsh
++        run: |
++          $version = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
++          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
++
++      - name: Build GPUI release binaries
++        shell: pwsh
++        run: |
++          ./scripts/build-windows-product.ps1 -Configuration release -TargetDirectory target
++
++      - name: Package Windows Portable ZIP
++        shell: pwsh
++        run: |
++          ./scripts/package-release.ps1 `
++            -Version "${{ steps.meta.outputs.version }}" `
++            -PackageBrand Pebrel `
++            -Architecture ${{ inputs.architecture }} `
++            -OutputDirectory dist `
++            -TargetDirectory target `
++            -SkipBuild `
++            -Force
++
++      - name: Verify portable marker inside ZIP
++        shell: pwsh
++        run: |
++          $zipPath = "dist/Pebrel-v${{ steps.meta.outputs.version }}-windows-${{ inputs.architecture }}.zip"
++          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing artifact: $zipPath" }
++          Add-Type -AssemblyName System.IO.Compression.FileSystem
++          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
++          try {
++              $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
++              if ($names -notcontains 'pebrel.portable') {
++                  throw 'Portable ZIP is missing pebrel.portable marker!'
++              }
++              Write-Host "Verified portable ZIP ($($names.Count) entries): $zipPath"
++          } finally {
++              $archive.Dispose()
++          }
++
++      - name: Upload Windows Portable ZIP
++        uses: actions/upload-artifact@v4
++        with:
++          name: Pebrel-v${{ steps.meta.outputs.version }}-portable-windows-${{ inputs.architecture }}
++          path: dist/Pebrel-v${{ steps.meta.outputs.version }}-windows-${{ inputs.architecture }}.zip
++          if-no-files-found: error
++          retention-days: 30
+diff --git a/packaging/windows/pebrel.portable b/packaging/windows/pebrel.portable
+new file mode 100644
+index 0000000..f7bcd43
+--- /dev/null
++++ b/packaging/windows/pebrel.portable
+@@ -0,0 +1,2 @@
++# Presence of this file next to pebrel.exe enables portable data + zero host pollution mode.
++# All settings, sessions, credentials, logs, caches, and temporary files stay under ./data/.
+diff --git a/pebrel_app/src/ai_hook/local/codex_hooks.rs b/pebrel_app/src/ai_hook/local/codex_hooks.rs
+index 76cf4ce..c8de999 100644
+--- a/pebrel_app/src/ai_hook/local/codex_hooks.rs
++++ b/pebrel_app/src/ai_hook/local/codex_hooks.rs
+@@ -37,7 +37,7 @@ fn write_changed(path: &Path, value: &str) -> io::Result<bool> {
+ }
+ 
+ fn probe(args: &[&str]) -> Option<String> {
+-    let mut output = tempfile::tempfile().ok()?;
++    let mut output = tempfile::tempfile_in(pebrel_settings::temp_dir()).ok()?;
+     #[cfg(windows)]
+     let mut command = {
+         let mut command = Command::new("cmd.exe");
+diff --git a/pebrel_app/src/ai_hook/local/config_guard.rs b/pebrel_app/src/ai_hook/local/config_guard.rs
+index ff7a1a3..65012b2 100644
+--- a/pebrel_app/src/ai_hook/local/config_guard.rs
++++ b/pebrel_app/src/ai_hook/local/config_guard.rs
+@@ -26,6 +26,9 @@ impl Drop for ConfigGuard {
+ }
+ 
+ pub fn spawn_config_guard() -> Option<ConfigGuard> {
++    if pebrel_settings::is_portable_mode() {
++        return None;
++    }
+     let (wake, receive) = mpsc::sync_channel(1);
+     let stop = Arc::new(AtomicBool::new(false));
+     let stopping = stop.clone();
+diff --git a/pebrel_app/src/ai_providers/install.rs b/pebrel_app/src/ai_providers/install.rs
+index bdf8d3f..ee497b5 100644
+--- a/pebrel_app/src/ai_providers/install.rs
++++ b/pebrel_app/src/ai_providers/install.rs
+@@ -58,7 +58,7 @@ fn script(agent: AgentKind, windows: bool) -> Option<String> {
+                 let package =
+                     if agent == AgentKind::Gemini { "@google/gemini-cli" } else { "@opencode/cli" };
+                 format!(
+-                    "{}\n& npm.cmd install --global --prefix (Join-Path $env:APPDATA 'npm') {package}\nif ($LASTEXITCODE -ne 0) {{ throw 'npm installation failed' }}\nAdd-InstallPath (Join-Path $env:APPDATA 'npm')",
++                    "{}\n$npmPrefix = if ($env:PEBREL_CONFIG_DIR) {{ Join-Path $env:PEBREL_CONFIG_DIR 'npm' }} else {{ Join-Path $env:APPDATA 'npm' }}\n& npm.cmd install --global --prefix $npmPrefix {package}\nif ($LASTEXITCODE -ne 0) {{ throw 'npm installation failed' }}\nAdd-InstallPath $npmPrefix",
+                     include_str!("install/node.ps1")
+                 )
+             },
+diff --git a/pebrel_app/src/ai_providers/install/node.ps1 b/pebrel_app/src/ai_providers/install/node.ps1
+index 223c139..8a6c2da 100644
+--- a/pebrel_app/src/ai_providers/install/node.ps1
++++ b/pebrel_app/src/ai_providers/install/node.ps1
+@@ -1,8 +1,10 @@
+ # 用户级 Node 仅在 npm 缺失或 Node 过旧时安装；不需要管理员权限。
+ function Add-InstallPath([string]$directory) {
+-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+-    if (($userPath -split ';') -notcontains $directory) {
+-        [Environment]::SetEnvironmentVariable('Path', "$directory;$userPath", 'User')
++    if (-not $env:PEBREL_CONFIG_DIR) {
++        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
++        if (($userPath -split ';') -notcontains $directory) {
++            [Environment]::SetEnvironmentVariable('Path', "$directory;$userPath", 'User')
++        }
+     }
+     $env:Path = "$directory;$env:Path"
+ }
+@@ -17,14 +19,16 @@ if (-not $nodeReady) {
+     $match = [regex]::Match($sums, "(?m)^([a-f0-9]{64})\s+(node-v22\.\d+\.\d+-win-$arch\.zip)\r?$")
+     if (-not $match.Success) { throw 'Node release checksum is missing' }
+     $archive = $match.Groups[2].Value
+-    $stage = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
++    $tempBase = if ($env:PEBREL_CONFIG_DIR) { Join-Path $env:PEBREL_CONFIG_DIR 'tmp' } else { [IO.Path]::GetTempPath() }
++    New-Item -ItemType Directory -Path $tempBase -Force | Out-Null
++    $stage = Join-Path $tempBase ([Guid]::NewGuid().ToString())
+     New-Item -ItemType Directory -Path $stage | Out-Null
+     try {
+         Write-Host 'Downloading Node.js 22 LTS...'
+         $zip = Join-Path $stage $archive
+         Invoke-WebRequest -UseBasicParsing "$base/$archive" -OutFile $zip
+         if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $match.Groups[1].Value) { throw 'Node download checksum mismatch' }
+-        $root = Join-Path $env:LOCALAPPDATA 'Pebrel\cli-node'
++        $root = if ($env:PEBREL_CONFIG_DIR) { Join-Path $env:PEBREL_CONFIG_DIR 'cli-node' } else { Join-Path $env:LOCALAPPDATA 'Pebrel\cli-node' }
+         Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+         Add-InstallPath (Join-Path $root ([IO.Path]::GetFileNameWithoutExtension($archive)))
+     } finally {
+diff --git a/pebrel_app/src/app_icon/windows/taskbar/shortcuts.rs b/pebrel_app/src/app_icon/windows/taskbar/shortcuts.rs
+index b027f5b..2039ad3 100644
+--- a/pebrel_app/src/app_icon/windows/taskbar/shortcuts.rs
++++ b/pebrel_app/src/app_icon/windows/taskbar/shortcuts.rs
+@@ -69,6 +69,9 @@ fn update_link(path: &Path, executable: &Path, icon: &Path) -> windows::core::Re
+ }
+ 
+ fn isolated_configuration() -> bool {
++    if pebrel_settings::is_portable_mode() {
++        return true;
++    }
+     // 更新器也会显式传入正式配置目录；只有不同的目录才需要保护已安装的快捷方式。
+     pebrel_settings::settings_dir_override()
+         .is_some_and(|path| separate_profile(&path, &pebrel_settings::default_settings_dir()))
+diff --git a/pebrel_app/src/clipboard.rs b/pebrel_app/src/clipboard.rs
+index 26032cd..fd7f401 100644
+--- a/pebrel_app/src/clipboard.rs
++++ b/pebrel_app/src/clipboard.rs
+@@ -43,7 +43,10 @@ impl Clipboard {
+ pub(crate) fn stage_image_png(png: &[u8]) -> std::io::Result<tempfile::TempPath> {
+     use std::io::Write as _;
+ 
+-    let mut file = tempfile::Builder::new().prefix("pebrel-paste-").suffix(".png").tempfile()?;
++    let mut file = tempfile::Builder::new()
++        .prefix("pebrel-paste-")
++        .suffix(".png")
++        .tempfile_in(pebrel_settings::temp_dir())?;
+     file.write_all(png)?;
+     file.flush()?;
+     Ok(file.into_temp_path())
+diff --git a/pebrel_app/src/completion/metadata.rs b/pebrel_app/src/completion/metadata.rs
+index 8b807c5..1f685a5 100644
+--- a/pebrel_app/src/completion/metadata.rs
++++ b/pebrel_app/src/completion/metadata.rs
+@@ -276,7 +276,7 @@ impl Execution {
+                 }
+                 if !script.is_empty() {
+                     // Python receives a bounded, isolated program through a private temporary file.
+-                    let mut file = tempfile::tempfile().ok()?;
++                    let mut file = tempfile::tempfile_in(pebrel_settings::temp_dir()).ok()?;
+                     use std::io::{Seek as _, Write as _};
+                     file.write_all(script).ok()?;
+                     file.rewind().ok()?;
+diff --git a/pebrel_app/src/config/source.rs b/pebrel_app/src/config/source.rs
+index 364c13c..809e4b6 100644
+--- a/pebrel_app/src/config/source.rs
++++ b/pebrel_app/src/config/source.rs
+@@ -52,9 +52,10 @@ impl DiscoveryRoots {
+             #[cfg(not(windows))]
+             system_dir: Some(PathBuf::from("/etc")),
+             windows_portable: cfg!(windows),
+-            isolated: ["PEBREL_CONFIG_DIR", "NEBULA_CONFIG_DIR"]
+-                .into_iter()
+-                .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty())),
++            isolated: pebrel_settings::is_portable_mode()
++                || ["PEBREL_CONFIG_DIR", "NEBULA_CONFIG_DIR"]
++                    .into_iter()
++                    .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty())),
+         }
+     }
+ 
+diff --git a/pebrel_app/src/display/ui/theme.rs b/pebrel_app/src/display/ui/theme.rs
+index f5024ef..4011129 100644
+--- a/pebrel_app/src/display/ui/theme.rs
++++ b/pebrel_app/src/display/ui/theme.rs
+@@ -921,7 +921,7 @@ fn nord_skin() -> Skin {
+ /// polls `%TEMP%\nebula_theme.txt` and recolors its segments to match. Written
+ /// atomically (tmp + rename) so readers never see a torn value.
+ pub(crate) fn write_nebula_prompt_theme(theme: NebulaTheme) {
+-    let dir = std::env::temp_dir();
++    let dir = pebrel_settings::temp_dir();
+     let path = dir.join("pebrel_theme.txt");
+     let tmp = dir.join(format!("nebula_theme.{}.tmp", std::process::id()));
+ 
+diff --git a/pebrel_app/src/font_install.rs b/pebrel_app/src/font_install.rs
+index d42a8e3..f24fe13 100644
+--- a/pebrel_app/src/font_install.rs
++++ b/pebrel_app/src/font_install.rs
+@@ -286,7 +286,9 @@ pub fn imported_font_files() -> Vec<PathBuf> {
+     // 的字体会「消失」，探测实例仍应能看见它们。改名前导入到 `Nebula\fonts` 的
+     // 字体不在启动迁移的清单里，同样读取。
+     #[cfg(windows)]
+-    if let Some(appdata) = std::env::var_os("APPDATA") {
++    if !pebrel_settings::is_portable_mode()
++        && let Some(appdata) = std::env::var_os("APPDATA")
++    {
+         for name in ["Pebrel", "Nebula"] {
+             let user_fonts = PathBuf::from(&appdata).join(name).join("fonts");
+             if user_fonts != imported_font_directory() {
+diff --git a/pebrel_app/src/gpui_shell/file_editor/images.rs b/pebrel_app/src/gpui_shell/file_editor/images.rs
+index 3ed47a1..436fa42 100644
+--- a/pebrel_app/src/gpui_shell/file_editor/images.rs
++++ b/pebrel_app/src/gpui_shell/file_editor/images.rs
+@@ -51,7 +51,7 @@ pub(super) fn flatten_local_image_url(url: &str, base: Option<&Path>) -> String
+     let Some(png) = crate::gpui_shell::http::flatten_animated_to_png(&bytes) else {
+         return url.to_owned();
+     };
+-    let cache = std::env::temp_dir().join("nebula-md-img");
++    let cache = pebrel_settings::temp_dir().join("nebula-md-img");
+     if std::fs::create_dir_all(&cache).is_err() {
+         return url.to_owned();
+     }
+diff --git a/pebrel_app/src/logging.rs b/pebrel_app/src/logging.rs
+index 47c5db2..96315a5 100644
+--- a/pebrel_app/src/logging.rs
++++ b/pebrel_app/src/logging.rs
+@@ -256,7 +256,7 @@ struct OnDemandLogFile {
+ 
+ impl OnDemandLogFile {
+     fn new() -> Self {
+-        let mut path = env::temp_dir();
++        let mut path = pebrel_settings::temp_dir();
+         path.push(format!("Pebrel-{}.log", process::id()));
+ 
+         // Set log path as an environment variable.
+diff --git a/pebrel_app/src/main.rs b/pebrel_app/src/main.rs
+index 5bc5aea..b396c53 100644
+--- a/pebrel_app/src/main.rs
++++ b/pebrel_app/src/main.rs
+@@ -191,8 +191,12 @@ fn main() -> Result<(), Box<dyn Error>> {
+     if let Some(code) = platform::ai_session_identity::run_helper_if_requested() {
+         std::process::exit(code);
+     }
+-    // No worker threads exist yet; import the new override names for legacy readers.
+-    unsafe { platform::environment::import_environment_aliases() };
++    // No worker threads exist yet; import the new override names for legacy readers,
++    // then bind portable data/temp paths when running in portable mode.
++    unsafe {
++        platform::environment::import_environment_aliases();
++        platform::environment::activate_portable_environment();
++    }
+     // OpenSSH AskPass reuses the GUI executable as a credential helper. It
+     // must exit before CLI parsing or window initialization because ssh passes
+     // the human-readable prompt as an argument, not as a Nebula subcommand.
+diff --git a/pebrel_app/src/platform/credentials.rs b/pebrel_app/src/platform/credentials.rs
+index bd586b8..3bd255a 100644
+--- a/pebrel_app/src/platform/credentials.rs
++++ b/pebrel_app/src/platform/credentials.rs
+@@ -1,6 +1,9 @@
+ use std::borrow::Cow;
+ use std::io;
+ 
++#[path = "credentials/portable.rs"]
++mod portable;
++
+ struct CredentialIdentity<'a> {
+     service: &'static str,
+     target: Cow<'a, str>,
+@@ -30,6 +33,9 @@ impl<'a> CredentialIdentity<'a> {
+ }
+ 
+ pub fn load(target: &str) -> io::Result<Option<Vec<u8>>> {
++    if pebrel_settings::is_portable_mode() {
++        return portable::load(&CredentialIdentity::current(target).target);
++    }
+     load_with(target, load_at)
+ }
+ 
+@@ -51,10 +57,16 @@ pub fn store(target: &str, secret: &[u8]) -> io::Result<()> {
+ }
+ 
+ pub fn store_with_username(target: &str, username: &str, secret: &[u8]) -> io::Result<()> {
++    if pebrel_settings::is_portable_mode() {
++        return portable::store(&CredentialIdentity::current(target).target, secret);
++    }
+     store_at(&CredentialIdentity::current(target), username, secret)
+ }
+ 
+ pub fn delete(target: &str) -> io::Result<()> {
++    if pebrel_settings::is_portable_mode() {
++        return portable::delete(&CredentialIdentity::current(target).target);
++    }
+     delete_with(target, delete_at)
+ }
+ 
+@@ -71,6 +83,9 @@ fn delete_with(
+ }
+ 
+ pub fn can_store() -> bool {
++    if pebrel_settings::is_portable_mode() {
++        return true;
++    }
+     #[cfg(any(windows, target_os = "macos"))]
+     {
+         true
+diff --git a/pebrel_app/src/platform/credentials/portable.rs b/pebrel_app/src/platform/credentials/portable.rs
+new file mode 100644
+index 0000000..f970ef8
+--- /dev/null
++++ b/pebrel_app/src/platform/credentials/portable.rs
+@@ -0,0 +1,190 @@
++//! Self-contained AES-256-GCM credential vault stored inside the portable data
++//! directory so portable runs never read or write the host OS credential store.
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++use aes_gcm::aead::{Aead, Payload};
++use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
++use base64::Engine as _;
++use serde::{Deserialize, Serialize};
++
++const KEY_FILE: &str = "portable_credentials.key";
++const VAULT_FILE: &str = "portable_credentials.json";
++const AAD: &[u8] = b"PEBREL_PORTABLE_CRED_V1";
++const KEY_LEN: usize = 32;
++const NONCE_LEN: usize = 12;
++
++static VAULT_LOCK: Mutex<()> = Mutex::new(());
++
++#[derive(Default, Serialize, Deserialize)]
++struct VaultFile {
++    version: u32,
++    entries: BTreeMap<String, EncryptedEntry>,
++}
++
++#[derive(Serialize, Deserialize)]
++struct EncryptedEntry {
++    nonce: String,
++    ciphertext: String,
++}
++
++fn root_dir() -> PathBuf {
++    pebrel_settings::settings_dir()
++}
++
++fn load_or_create_key(dir: &Path) -> io::Result<zeroize::Zeroizing<[u8; KEY_LEN]>> {
++    let key_path = dir.join(KEY_FILE);
++    match fs::read(&key_path) {
++        Ok(raw) => {
++            let trimmed = String::from_utf8_lossy(&raw);
++            let decoded = base64::engine::general_purpose::STANDARD
++                .decode(trimmed.trim())
++                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++            let key: [u8; KEY_LEN] = decoded
++                .try_into()
++                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid key length"))?;
++            Ok(zeroize::Zeroizing::new(key))
++        },
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {
++            fs::create_dir_all(dir)?;
++            let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
++            getrandom::fill(key.as_mut())
++                .map_err(|err| io::Error::other(format!("portable credential key rng: {err}")))?;
++            let encoded = base64::engine::general_purpose::STANDARD.encode(key.as_ref());
++            crate::atomic_file::write_private(&key_path, encoded.as_bytes())?;
++            Ok(key)
++        },
++        Err(error) => Err(error),
++    }
++}
++
++fn load_existing_key(dir: &Path) -> io::Result<Option<zeroize::Zeroizing<[u8; KEY_LEN]>>> {
++    let key_path = dir.join(KEY_FILE);
++    match fs::read(&key_path) {
++        Ok(raw) => {
++            let trimmed = String::from_utf8_lossy(&raw);
++            let decoded = base64::engine::general_purpose::STANDARD
++                .decode(trimmed.trim())
++                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++            let key: [u8; KEY_LEN] = decoded
++                .try_into()
++                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid key length"))?;
++            Ok(Some(zeroize::Zeroizing::new(key)))
++        },
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++        Err(error) => Err(error),
++    }
++}
++
++fn read_vault(dir: &Path) -> io::Result<VaultFile> {
++    let path = dir.join(VAULT_FILE);
++    match fs::read(&path) {
++        Ok(bytes) => serde_json::from_slice(&bytes)
++            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {
++            Ok(VaultFile { version: 1, entries: BTreeMap::new() })
++        },
++        Err(error) => Err(error),
++    }
++}
++
++fn write_vault(dir: &Path, vault: &VaultFile) -> io::Result<()> {
++    fs::create_dir_all(dir)?;
++    let bytes = serde_json::to_vec_pretty(vault)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    crate::atomic_file::write_private(&dir.join(VAULT_FILE), &bytes)
++}
++
++pub(super) fn load_in(dir: &Path, target: &str) -> io::Result<Option<Vec<u8>>> {
++    let _guard = VAULT_LOCK.lock().unwrap_or_else(|error| error.into_inner());
++    let Some(key) = load_existing_key(dir)? else {
++        return Ok(None);
++    };
++    let vault = read_vault(dir)?;
++    let Some(entry) = vault.entries.get(target) else {
++        return Ok(None);
++    };
++    let nonce_bytes = base64::engine::general_purpose::STANDARD
++        .decode(&entry.nonce)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    let ciphertext = base64::engine::general_purpose::STANDARD
++        .decode(&entry.ciphertext)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    let nonce = Nonce::try_from(nonce_bytes.as_slice())
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid credential nonce"))?;
++    let plaintext = Aes256Gcm::new((&*key).into())
++        .decrypt(&nonce, Payload { msg: &ciphertext, aad: AAD })
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential decryption failed"))?;
++    Ok(Some(plaintext))
++}
++
++pub(super) fn store_in(dir: &Path, target: &str, secret: &[u8]) -> io::Result<()> {
++    let _guard = VAULT_LOCK.lock().unwrap_or_else(|error| error.into_inner());
++    let key = load_or_create_key(dir)?;
++    let mut vault = read_vault(dir)?;
++    vault.version = 1;
++    let mut nonce_bytes = [0u8; NONCE_LEN];
++    getrandom::fill(&mut nonce_bytes)
++        .map_err(|err| io::Error::other(format!("portable credential nonce rng: {err}")))?;
++    let nonce = Nonce::try_from(&nonce_bytes[..])
++        .map_err(|_| io::Error::other("invalid credential nonce"))?;
++    let ciphertext = Aes256Gcm::new((&*key).into())
++        .encrypt(&nonce, Payload { msg: secret, aad: AAD })
++        .map_err(|_| io::Error::other("credential encryption failed"))?;
++    vault.entries.insert(
++        target.to_owned(),
++        EncryptedEntry {
++            nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
++            ciphertext: base64::engine::general_purpose::STANDARD.encode(ciphertext),
++        },
++    );
++    write_vault(dir, &vault)
++}
++
++pub(super) fn delete_in(dir: &Path, target: &str) -> io::Result<()> {
++    let _guard = VAULT_LOCK.lock().unwrap_or_else(|error| error.into_inner());
++    let mut vault = read_vault(dir)?;
++    if vault.entries.remove(target).is_some() {
++        write_vault(dir, &vault)?;
++    }
++    Ok(())
++}
++
++pub(super) fn load(target: &str) -> io::Result<Option<Vec<u8>>> {
++    load_in(&root_dir(), target)
++}
++
++pub(super) fn store(target: &str, secret: &[u8]) -> io::Result<()> {
++    store_in(&root_dir(), target, secret)
++}
++
++pub(super) fn delete(target: &str) -> io::Result<()> {
++    delete_in(&root_dir(), target)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn portable_vault_round_trips_and_deletes_inside_data_dir() {
++        let dir = tempfile::tempdir().unwrap();
++        let target = "Pebrel/SSH/user@example.invalid";
++        assert_eq!(load_in(dir.path(), target).unwrap(), None);
++        store_in(dir.path(), target, b"secret-value").unwrap();
++        assert!(dir.path().join(KEY_FILE).is_file());
++        assert!(dir.path().join(VAULT_FILE).is_file());
++        assert_eq!(load_in(dir.path(), target).unwrap().as_deref(), Some(b"secret-value".as_slice()));
++        store_in(dir.path(), target, b"updated-secret").unwrap();
++        assert_eq!(
++            load_in(dir.path(), target).unwrap().as_deref(),
++            Some(b"updated-secret".as_slice())
++        );
++        delete_in(dir.path(), target).unwrap();
++        assert_eq!(load_in(dir.path(), target).unwrap(), None);
++    }
++}
+diff --git a/pebrel_app/src/platform/dirs.rs b/pebrel_app/src/platform/dirs.rs
+index 2f50a4e..a51f92a 100644
+--- a/pebrel_app/src/platform/dirs.rs
++++ b/pebrel_app/src/platform/dirs.rs
+@@ -87,6 +87,9 @@ pub(crate) fn adopted_data_entry(name: &str) -> PathBuf {
+ 
+ /// 旧计算方式的落点。设了覆盖目录时新旧都指向覆盖目录，无需复制。
+ fn pre_rename_entry_dir() -> Option<PathBuf> {
++    if pebrel_settings::is_portable_mode() {
++        return None;
++    }
+     let overridden = ["PEBREL_CONFIG_DIR", "NEBULA_CONFIG_DIR"]
+         .into_iter()
+         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+diff --git a/pebrel_app/src/platform/environment.rs b/pebrel_app/src/platform/environment.rs
+index c83bc57..74e4850 100644
+--- a/pebrel_app/src/platform/environment.rs
++++ b/pebrel_app/src/platform/environment.rs
+@@ -88,6 +88,23 @@ pub unsafe fn import_environment_aliases() {
+     }
+ }
+ 
++/// Must run before any threads start: bind portable `<exe_dir>/data` into the
++/// process environment so `pebrel_terminal` and child shells (PowerShell 5.1,
++/// Git Bash) automatically inherit it without touching `%APPDATA%` or `%TEMP%`.
++pub unsafe fn activate_portable_environment() {
++    let Some(portable_data) = pebrel_settings::portable_root_dir() else {
++        return;
++    };
++    if pebrel_settings::settings_dir_override().is_none() {
++        let _ = std::fs::create_dir_all(&portable_data);
++        unsafe {
++            std::env::set_var("PEBREL_CONFIG_DIR", &portable_data);
++            std::env::set_var("NEBULA_CONFIG_DIR", &portable_data);
++        }
++    }
++    let _ = std::fs::create_dir_all(pebrel_settings::temp_dir());
++}
++
+ pub(crate) fn environment_aliases(
+     variables: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+ ) -> Vec<(String, std::ffi::OsString)> {
+diff --git a/pebrel_app/src/platform/notifications.rs b/pebrel_app/src/platform/notifications.rs
+index 0f5ce96..2ad9496 100644
+--- a/pebrel_app/src/platform/notifications.rs
++++ b/pebrel_app/src/platform/notifications.rs
+@@ -271,6 +271,10 @@ mod win {
+     }
+ 
+     fn register_icon(variant: pebrel_settings::AppIconName) -> Result<(), String> {
++        if pebrel_settings::is_portable_mode() {
++            let _ = ensure_icon_file(variant);
++            return Ok(());
++        }
+         let subkey = format!(r"Software\Classes\AppUserModelId\{AUMID}");
+         set_reg_sz(&subkey, "DisplayName", crate::brand::NAME)?;
+         match ensure_icon_file(variant) {
+diff --git a/pebrel_app/src/platform/process_output.rs b/pebrel_app/src/platform/process_output.rs
+index 5502cb6..d7d4318 100644
+--- a/pebrel_app/src/platform/process_output.rs
++++ b/pebrel_app/src/platform/process_output.rs
+@@ -27,7 +27,7 @@ pub(crate) fn read_with_input(
+     if input.is_empty() {
+         command.stdin(Stdio::null());
+     } else {
+-        let mut stdin = tempfile::tempfile()?;
++        let mut stdin = tempfile::tempfile_in(pebrel_settings::temp_dir())?;
+         stdin.write_all(input)?;
+         stdin.rewind()?;
+         command.stdin(stdin);
+@@ -47,7 +47,7 @@ pub(crate) fn read_cancellable_with_stdin(
+         return Err(io::ErrorKind::Interrupted.into());
+     }
+     // 临时文件避免子进程继承 stdout 后让读管道线程永不退出。
+-    let mut output = tempfile::tempfile()?;
++    let mut output = tempfile::tempfile_in(pebrel_settings::temp_dir())?;
+     command.stdout(output.try_clone()?).stderr(Stdio::null());
+     super::process::configure_process_group(&mut command);
+     #[cfg(test)]
+diff --git a/pebrel_app/src/platform/session_storage.rs b/pebrel_app/src/platform/session_storage.rs
+index 569626e..3e45893 100644
+--- a/pebrel_app/src/platform/session_storage.rs
++++ b/pebrel_app/src/platform/session_storage.rs
+@@ -19,7 +19,11 @@ pub(crate) fn path() -> io::Result<PathBuf> {
+     // Process identity and profile are fixed. Validate native storage once,
+     // without caching a transient preparation failure or repeating ACL I/O at 1 Hz.
+     let ordinary = super::dirs::data_dir().join("session.json");
+-    let path = select_path(super::elevation::is_elevated(), ordinary, elevated_path)?;
++    let path = if pebrel_settings::is_portable_mode() {
++        ordinary
++    } else {
++        select_path(super::elevation::is_elevated(), ordinary, elevated_path)?
++    };
+     let _ = PATH.set(path.clone());
+     Ok(path)
+ }
+diff --git a/pebrel_app/src/platform/startup.rs b/pebrel_app/src/platform/startup.rs
+index 863bc08..b2d46d5 100644
+--- a/pebrel_app/src/platform/startup.rs
++++ b/pebrel_app/src/platform/startup.rs
+@@ -111,6 +111,9 @@ pub(crate) fn start_hidden(
+ 
+ /// The installer and Settings manage the same per-user Startup shortcut.
+ pub(crate) fn launch_at_login() -> bool {
++    if pebrel_settings::is_portable_mode() {
++        return false;
++    }
+     #[cfg(windows)]
+     return startup_directory().is_ok_and(|directory| directory.join("Pebrel.lnk").is_file());
+     #[cfg(unix)]
+@@ -118,6 +121,15 @@ pub(crate) fn launch_at_login() -> bool {
+ }
+ 
+ pub(crate) fn set_launch_at_login(enabled: bool) -> std::io::Result<()> {
++    if pebrel_settings::is_portable_mode() {
++        if enabled {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::Unsupported,
++                "Launch at login is disabled in portable mode to avoid host pollution",
++            ));
++        }
++        return Ok(());
++    }
+     #[cfg(windows)]
+     return set_startup_shortcut(&startup_directory()?, enabled);
+     #[cfg(unix)]
+diff --git a/pebrel_app/src/ssh.rs b/pebrel_app/src/ssh.rs
+index 4fa0c7d..db6e31f 100644
+--- a/pebrel_app/src/ssh.rs
++++ b/pebrel_app/src/ssh.rs
+@@ -670,7 +670,7 @@ pub fn build_askpass_env(
+     destination: &str,
+     session_id: u64,
+ ) -> SshAskpassEnv {
+-    let attempt_path = std::env::temp_dir()
++    let attempt_path = pebrel_settings::temp_dir()
+         .join(format!("pebrel-ssh-askpass-{}-{session_id}.flag", std::process::id()));
+     let _ = std::fs::remove_file(&attempt_path);
+     let mut values = std::collections::HashMap::new();
+diff --git a/pebrel_app/src/ssh_sftp.rs b/pebrel_app/src/ssh_sftp.rs
+index 316a19a..b315c2d 100644
+--- a/pebrel_app/src/ssh_sftp.rs
++++ b/pebrel_app/src/ssh_sftp.rs
+@@ -1374,7 +1374,7 @@ async fn execute_download_plan(
+ }
+ 
+ fn transfer_staging_root() -> SftpResult<PathBuf> {
+-    let base = std::env::temp_dir();
++    let base = pebrel_settings::temp_dir();
+     if !base.is_absolute() {
+         return Err(io::Error::other(format!(
+             "系统临时目录不是绝对路径，已拒绝跨主机复制: {}",
+diff --git a/pebrel_app/src/ssh_sftp/document.rs b/pebrel_app/src/ssh_sftp/document.rs
+index 80a6deb..f4c66cd 100644
+--- a/pebrel_app/src/ssh_sftp/document.rs
++++ b/pebrel_app/src/ssh_sftp/document.rs
+@@ -138,7 +138,7 @@ impl RemoteDocument {
+                 .map_err(map_error)?;
+             return Ok(self.clone());
+         }
+-        let staged = tempfile::NamedTempFile::new()?;
++        let staged = tempfile::NamedTempFile::new_in(pebrel_settings::temp_dir())?;
+         tokio::fs::write(staged.path(), &bytes).await?;
+         let stamp = transaction::FileStamp {
+             len: bytes.len() as u64,
+diff --git a/pebrel_app/src/ssh_sftp/export.rs b/pebrel_app/src/ssh_sftp/export.rs
+index 64f279b..8cf115f 100644
+--- a/pebrel_app/src/ssh_sftp/export.rs
++++ b/pebrel_app/src/ssh_sftp/export.rs
+@@ -87,8 +87,11 @@ impl SftpController {
+             move |context| async move {
+                 let prepare = async {
+                     context.check_cancelled()?;
+-                    let directory =
+-                        Arc::new(tempfile::Builder::new().prefix("pebrel-drag-").tempdir()?);
++                    let directory = Arc::new(
++                        tempfile::Builder::new()
++                            .prefix("pebrel-drag-")
++                            .tempdir_in(pebrel_settings::temp_dir())?,
++                    );
+                     let sftp = crate::ssh_session::open_sftp(&snapshot.destination).await?;
+                     let plan =
+                         build_download_plan(&sftp, entries, directory.path().to_owned(), &context)
+diff --git a/pebrel_app/src/theme_library/community/transfer.rs b/pebrel_app/src/theme_library/community/transfer.rs
+index cf3125e..6688ea3 100644
+--- a/pebrel_app/src/theme_library/community/transfer.rs
++++ b/pebrel_app/src/theme_library/community/transfer.rs
+@@ -151,7 +151,10 @@ pub(super) fn install_with(
+     if response.body().content_length().is_some_and(|length| length != entry.archive.bytes) {
+         return Err(Error::Integrity);
+     }
+-    let mut file = tempfile::Builder::new().prefix("pebrel-theme-").suffix(".zip").tempfile()?;
++    let mut file = tempfile::Builder::new()
++        .prefix("pebrel-theme-")
++        .suffix(".zip")
++        .tempfile_in(pebrel_settings::temp_dir())?;
+     copy_verified(
+         &mut response.body_mut().as_reader(),
+         file.as_file_mut(),
+diff --git a/pebrel_app/src/window_context/welcome.rs b/pebrel_app/src/window_context/welcome.rs
+index dcb3c4c..bd069fc 100644
+--- a/pebrel_app/src/window_context/welcome.rs
++++ b/pebrel_app/src/window_context/welcome.rs
+@@ -174,7 +174,7 @@ fn nebula_fastfetch_script_path(narrow: bool) -> Option<std::path::PathBuf> {
+     } else {
+         (&WIDE, "nebula_fastfetch_intro.ps1")
+     };
+-    cached_fastfetch_script_path(cell, std::env::temp_dir().join(file), narrow)
++    cached_fastfetch_script_path(cell, pebrel_settings::temp_dir().join(file), narrow)
+ }
+ 
+ #[cfg(windows)]
+diff --git a/pebrel_settings/src/lib.rs b/pebrel_settings/src/lib.rs
+index 0fbc881..2d67d3e 100644
+--- a/pebrel_settings/src/lib.rs
++++ b/pebrel_settings/src/lib.rs
+@@ -69,8 +69,10 @@ mod reset;
+ pub use reset::restore_default_settings;
+ mod paths;
+ pub use paths::{
+-    adopt_legacy_data_file, canonical_data_file_name, default_settings_dir, is_migration_artifact,
+-    legacy_data_file_name, migrate_legacy_data, settings_dir, settings_dir_override, settings_path,
++    PORTABLE_ENV, PORTABLE_MARKER_FILE, adopt_legacy_data_file, canonical_data_file_name,
++    default_settings_dir, is_migration_artifact, is_portable_mode, legacy_data_file_name,
++    migrate_legacy_data, portable_root_dir, settings_dir, settings_dir_override, settings_path,
++    temp_dir,
+ };
+ 
+ /// `nebula_settings.txt` 的键值视图。行格式 `key=value`；键大小写不敏感，
+diff --git a/pebrel_settings/src/paths.rs b/pebrel_settings/src/paths.rs
+index 9d459c3..5c6671d 100644
+--- a/pebrel_settings/src/paths.rs
++++ b/pebrel_settings/src/paths.rs
+@@ -1,6 +1,6 @@
+ use std::ffi::OsString;
+ use std::io;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
+ #[path = "paths/migration.rs"]
+ mod migration;
+@@ -9,6 +9,13 @@ pub use migration::{
+     adopt_legacy_data_file, canonical_data_file_name, is_migration_artifact, legacy_data_file_name,
+ };
+ 
++/// Marker file placed next to the executable to enable self-contained portable
++/// data storage and zero host pollution.
++pub const PORTABLE_MARKER_FILE: &str = "pebrel.portable";
++
++/// Environment variable that forces portable mode even without the marker file.
++pub const PORTABLE_ENV: &str = "PEBREL_PORTABLE";
++
+ fn first_override(mut variable: impl FnMut(&str) -> Option<OsString>) -> Option<PathBuf> {
+     ["PEBREL_CONFIG_DIR", "NEBULA_CONFIG_DIR"]
+         .into_iter()
+@@ -16,6 +23,41 @@ fn first_override(mut variable: impl FnMut(&str) -> Option<OsString>) -> Option<
+         .map(PathBuf::from)
+ }
+ 
++fn portable_env_enabled(value: Option<OsString>) -> bool {
++    let Some(value) = value else {
++        return false;
++    };
++    let text = value.to_string_lossy();
++    let trimmed = text.trim();
++    !trimmed.is_empty()
++        && trimmed != "0"
++        && !trimmed.eq_ignore_ascii_case("false")
++        && !trimmed.eq_ignore_ascii_case("no")
++        && !trimmed.eq_ignore_ascii_case("off")
++}
++
++fn portable_root_for(executable: Option<&Path>, env_value: Option<OsString>) -> Option<PathBuf> {
++    let dir = executable?.parent()?;
++    if dir.join(PORTABLE_MARKER_FILE).is_file() || portable_env_enabled(env_value) {
++        Some(dir.join("data"))
++    } else {
++        None
++    }
++}
++
++/// Returns `<exe_dir>/data` when running in portable mode (either a
++/// `pebrel.portable` marker file sits next to the executable or
++/// `PEBREL_PORTABLE` is truthy).
++pub fn portable_root_dir() -> Option<PathBuf> {
++    let executable = std::env::current_exe().ok();
++    portable_root_for(executable.as_deref(), std::env::var_os(PORTABLE_ENV))
++}
++
++/// Whether this process is running in zero-host-pollution portable mode.
++pub fn is_portable_mode() -> bool {
++    portable_root_dir().is_some()
++}
++
+ /// The explicit settings directory, including the legacy input alias.
+ pub fn settings_dir_override() -> Option<PathBuf> {
+     first_override(|name| std::env::var_os(name))
+@@ -53,18 +95,34 @@ pub fn default_settings_dir() -> PathBuf {
+     default_dir("Pebrel")
+ }
+ 
+-/// Pebrel's data directory. The legacy override remains an input alias.
++/// Pebrel's data directory. Explicit overrides take precedence, followed by
++/// portable `<exe_dir>/data`, followed by the OS default profile directory.
+ pub fn settings_dir() -> PathBuf {
+-    settings_dir_override().unwrap_or_else(default_settings_dir)
++    settings_dir_override().or_else(portable_root_dir).unwrap_or_else(default_settings_dir)
+ }
+ 
+ pub fn settings_path() -> PathBuf {
+     settings_dir().join("pebrel_settings.txt")
+ }
+ 
++/// Temporary working directory owned by Pebrel. In portable mode this stays
++/// inside `<data_dir>/tmp` instead of polluting the host `%TEMP%` directory.
++pub fn temp_dir() -> PathBuf {
++    if is_portable_mode() {
++        let dir = settings_dir().join("tmp");
++        let _ = std::fs::create_dir_all(&dir);
++        dir
++    } else {
++        std::env::temp_dir()
++    }
++}
++
+ /// Run at process startup before settings, databases or background tasks open.
+ pub fn migrate_legacy_data() -> io::Result<()> {
+     let destination = settings_dir();
++    if is_portable_mode() {
++        return std::fs::create_dir_all(&destination);
++    }
+     let source = settings_dir_override().unwrap_or_else(|| default_dir("Nebula"));
+     migration::migrate_data_at(&source, &destination).map_err(|error| {
+         io::Error::new(
+@@ -98,4 +156,22 @@ mod tests {
+         );
+         assert_eq!(first_override(|_| None), None);
+     }
++
++    #[test]
++    fn portable_mode_detects_marker_file_and_truthy_env() {
++        let root = std::env::temp_dir().join(format!("pebrel-portable-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&root);
++        std::fs::create_dir_all(&root).unwrap();
++        let exe = root.join("pebrel.exe");
++
++        assert_eq!(portable_root_for(Some(&exe), None), None);
++        assert_eq!(portable_root_for(Some(&exe), Some(OsString::from("0"))), None);
++        assert_eq!(portable_root_for(Some(&exe), Some(OsString::from("false"))), None);
++        assert_eq!(portable_root_for(Some(&exe), Some(OsString::from("1"))), Some(root.join("data")));
++
++        std::fs::write(root.join(PORTABLE_MARKER_FILE), b"").unwrap();
++        assert_eq!(portable_root_for(Some(&exe), None), Some(root.join("data")));
++
++        let _ = std::fs::remove_dir_all(&root);
++    }
+ }
+diff --git a/scripts/package-release.ps1 b/scripts/package-release.ps1
+index ffdfb27..44a2906 100644
+--- a/scripts/package-release.ps1
++++ b/scripts/package-release.ps1
+@@ -55,6 +55,7 @@ $temporaryZip = Join-Path $outputRoot ".$PackageBrand-v$Version-windows-$Archite
+ $manifest = [ordered]@{
+     'pebrel.exe'                                     = Join-Path $targetRoot 'pebrel.exe'
+     'pebrel.com'                                     = Join-Path $targetRoot 'pebrel-cli.exe'
++    'pebrel.portable'                                = Join-Path $repo 'packaging\windows\pebrel.portable'
+     'README.md'                                      = Join-Path $repo 'README.md'
+     'README.zh-CN.md'                                = Join-Path $repo 'README.zh-CN.md'
+     'runtime/pebrel-hook.exe'                        = Join-Path $targetRoot 'pebrel-hook.exe'
+diff --git a/scripts/tests/package-release.tests.ps1 b/scripts/tests/package-release.tests.ps1
+index ac9db42..9b0797e 100644
+--- a/scripts/tests/package-release.tests.ps1
++++ b/scripts/tests/package-release.tests.ps1
+@@ -79,6 +79,7 @@ try {
+         'licenses/THIRD-PARTY-NOTICES'
+         'pebrel.exe'
+         'pebrel.com'
++        'pebrel.portable'
+         'runtime/OpenConsole.exe'
+         'runtime/conpty.dll'
+         'runtime/pebrel-hook.exe'
