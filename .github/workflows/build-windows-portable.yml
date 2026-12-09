@@ -7,8 +7,15 @@ on:
         description: Target Windows architecture
         required: true
         type: choice
-        options: [x64, arm64]
+        options:
+          - x64
+          - arm64
         default: x64
+      version_override:
+        description: Optional version override (e.g. 2.6.6). Leave blank to auto-track latest Kuddev/pebrel release.
+        required: false
+        type: string
+        default: ""
       run_tests:
         description: Run portable unit tests and architecture checks before building
         required: true
@@ -32,10 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply portable zero-host-pollution patch
+      - name: Apply portable patch
         shell: pwsh
         run: |
-          # 跳过补丁中已存在于仓库的 workflow 文件本身，避免冲突
           git apply --exclude='.github/workflows/build-windows-portable.yml' .github/patches/pebrel-portable-zero-host-pollution.patch
 
       - uses: actions/setup-python@v5
@@ -57,6 +63,60 @@ jobs:
           python scripts/check_architecture.py
           python scripts/check_platform_cfg.py
 
+      - name: Resolve package version (auto-track latest upstream release)
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          $cargoVersion = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
+          $version = $null
+          $source = "Cargo.toml"
+
+          $override = "$env:INPUT_VERSION_OVERRIDE".Trim().TrimStart('v', 'V')
+          if ($override) {
+              if ($override -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
+                  throw "Invalid version_override: $override"
+              }
+              $version = $override
+              $source = "workflow_dispatch input"
+          } else {
+              try {
+                  $headers = @{
+                      "User-Agent" = "pebrel-portable-builder"
+                      "Accept"     = "application/vnd.github+json"
+                  }
+                  $release = Invoke-RestMethod -Uri "https://api.github.com/repos/Kuddev/pebrel/releases/latest" -Headers $headers -TimeoutSec 15
+                  $tag = "$($release.tag_name)".Trim().TrimStart('v', 'V')
+                  if ($tag -match '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
+                      $version = $tag
+                      $source = "Kuddev/pebrel latest release"
+                  }
+              } catch {
+                  Write-Warning "Failed to query Kuddev/pebrel latest release ($($_.Exception.Message)); falling back to Cargo.toml ($cargoVersion)."
+              }
+          }
+
+          if (-not $version) {
+              $version = $cargoVersion
+          }
+
+          Write-Host "Resolved Pebrel version: $version (source: $source, Cargo.toml: $cargoVersion)"
+          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          echo "PEBREL_VERSION_OVERRIDE=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if ($version -match '^([0-9]+)\.([0-9]+)\.([0-9]+)') {
+              $rcNums = "$($Matches[1]),$($Matches[2]),$($Matches[3]),0"
+              $rcPath = "pebrel_app/windows/nebula.rc"
+              $rc = Get-Content -LiteralPath $rcPath -Raw
+              $rc = [regex]::Replace($rc, '(?m)^FILEVERSION\s+[0-9,]+', "FILEVERSION $rcNums")
+              $rc = [regex]::Replace($rc, '(?m)^PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION $rcNums")
+              $rc = [regex]::Replace($rc, 'VALUE "FileVersion",\s*"[^"]+"', "VALUE `"FileVersion`", `"$version`"")
+              $rc = [regex]::Replace($rc, 'VALUE "ProductVersion",\s*"[^"]+"', "VALUE `"ProductVersion`", `"$version`"")
+              Set-Content -LiteralPath $rcPath -Value $rc -NoNewline -Encoding utf8
+              Write-Host "Synced $rcPath to $version ($rcNums)"
+          }
+
       - name: Run portable-mode unit tests
         if: ${{ inputs.run_tests }}
         shell: pwsh
@@ -69,13 +129,6 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/prepare-windows-runtime.ps1 -Destination assets/windows/conhost -Architecture ${{ inputs.architecture }}
-
-      - name: Resolve package version
-        id: meta
-        shell: pwsh
-        run: |
-          $version = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
-          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Build GPUI release binaries
         shell: pwsh
@@ -93,6 +146,23 @@ jobs:
             -TargetDirectory target `
             -SkipBuild `
             -Force
+
+      - name: Verify portable marker inside ZIP
+        shell: pwsh
+        run: |
+          $zipPath = "dist/Pebrel-v${{ steps.meta.outputs.version }}-windows-${{ inputs.architecture }}.zip"
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing artifact: $zipPath" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
+          try {
+              $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+              if ($names -notcontains 'pebrel.portable') {
+                  throw 'Portable ZIP is missing pebrel.portable marker!'
+              }
+              Write-Host "Verified portable ZIP ($($names.Count) entries): $zipPath"
+          } finally {
+              $archive.Dispose()
+          }
 
       - name: Upload Windows Portable ZIP
         uses: actions/upload-artifact@v4
