@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/build-windows-portable.yml b/.github/workflows/build-windows-portable.yml
 new file mode 100644
-index 0000000..9240382
+index 0000000..127faf4
 --- /dev/null
 +++ b/.github/workflows/build-windows-portable.yml
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,168 @@
 +name: Build Windows Portable (Zero Host Pollution)
 +
 +on:
@@ -17,6 +17,11 @@ index 0000000..9240382
 +          - x64
 +          - arm64
 +        default: x64
++      version_override:
++        description: Optional version override (e.g. 2.6.6). Leave blank to auto-track latest Kuddev/pebrel release.
++        required: false
++        type: string
++        default: ""
 +      run_tests:
 +        description: Run portable unit tests and architecture checks before building
 +        required: true
@@ -59,6 +64,60 @@ index 0000000..9240382
 +          python scripts/check_architecture.py
 +          python scripts/check_platform_cfg.py
 +
++      - name: Resolve package version (auto-track latest upstream release)
++        id: meta
++        shell: pwsh
++        env:
++          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
++        run: |
++          $cargoVersion = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
++          $version = $null
++          $source = "Cargo.toml"
++
++          $override = "$env:INPUT_VERSION_OVERRIDE".Trim().TrimStart('v', 'V')
++          if ($override) {
++              if ($override -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
++                  throw "Invalid version_override: $override"
++              }
++              $version = $override
++              $source = "workflow_dispatch input"
++          } else {
++              try {
++                  $headers = @{
++                      "User-Agent" = "pebrel-portable-builder"
++                      "Accept"     = "application/vnd.github+json"
++                  }
++                  $release = Invoke-RestMethod -Uri "https://api.github.com/repos/Kuddev/pebrel/releases/latest" -Headers $headers -TimeoutSec 15
++                  $tag = "$($release.tag_name)".Trim().TrimStart('v', 'V')
++                  if ($tag -match '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
++                      $version = $tag
++                      $source = "Kuddev/pebrel latest release"
++                  }
++              } catch {
++                  Write-Warning "Failed to query Kuddev/pebrel latest release ($($_.Exception.Message)); falling back to Cargo.toml ($cargoVersion)."
++              }
++          }
++
++          if (-not $version) {
++              $version = $cargoVersion
++          }
++
++          Write-Host "Resolved Pebrel version: $version (source: $source, Cargo.toml: $cargoVersion)"
++          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
++          echo "PEBREL_VERSION_OVERRIDE=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
++
++          if ($version -match '^([0-9]+)\.([0-9]+)\.([0-9]+)') {
++              $rcNums = "$($Matches[1]),$($Matches[2]),$($Matches[3]),0"
++              $rcPath = "pebrel_app/windows/nebula.rc"
++              $rc = Get-Content -LiteralPath $rcPath -Raw
++              $rc = [regex]::Replace($rc, '(?m)^FILEVERSION\s+[0-9,]+', "FILEVERSION $rcNums")
++              $rc = [regex]::Replace($rc, '(?m)^PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION $rcNums")
++              $rc = [regex]::Replace($rc, 'VALUE "FileVersion",\s*"[^"]+"', "VALUE `"FileVersion`", `"$version`"")
++              $rc = [regex]::Replace($rc, 'VALUE "ProductVersion",\s*"[^"]+"', "VALUE `"ProductVersion`", `"$version`"")
++              Set-Content -LiteralPath $rcPath -Value $rc -NoNewline -Encoding utf8
++              Write-Host "Synced $rcPath to $version ($rcNums)"
++          }
++
 +      - name: Run portable-mode unit tests
 +        if: ${{ inputs.run_tests }}
 +        shell: pwsh
@@ -71,13 +130,6 @@ index 0000000..9240382
 +        shell: pwsh
 +        run: |
 +          ./scripts/prepare-windows-runtime.ps1 -Destination assets/windows/conhost -Architecture ${{ inputs.architecture }}
-+
-+      - name: Resolve package version
-+        id: meta
-+        shell: pwsh
-+        run: |
-+          $version = (python scripts/preview_release.py --print-package-version pebrel_app/Cargo.toml).Trim()
-+          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 +
 +      - name: Build GPUI release binaries
 +        shell: pwsh
@@ -128,6 +180,48 @@ index 0000000..f7bcd43
 @@ -0,0 +1,2 @@
 +# Presence of this file next to pebrel.exe enables portable data + zero host pollution mode.
 +# All settings, sessions, credentials, logs, caches, and temporary files stay under ./data/.
+diff --git a/pebrel_app/build.rs b/pebrel_app/build.rs
+index f538ada..6c433db 100644
+--- a/pebrel_app/build.rs
++++ b/pebrel_app/build.rs
+@@ -17,10 +17,13 @@ fn main() {
+     )
+     .unwrap_or_else(|error| panic!("translation catalog validation failed: {error}"));
+ 
+-    let mut version = String::from(env!("CARGO_PKG_VERSION"));
++    println!("cargo:rerun-if-env-changed=PEBREL_VERSION_OVERRIDE");
++    let pkg_version = resolve_pkg_version();
++    let mut version = pkg_version.clone();
+     if let Some(commit_hash) = commit_hash() {
+         version = format!("{version} ({commit_hash})");
+     }
++    println!("cargo:rustc-env=PEBREL_PKG_VERSION={pkg_version}");
+     println!("cargo:rustc-env=VERSION={version}");
+ 
+     #[cfg(feature = "legacy-shell")]
+@@ -108,6 +111,22 @@ fn deploy_conpty() {
+     }
+ }
+ 
++fn resolve_pkg_version() -> String {
++    if let Ok(raw) = env::var("PEBREL_VERSION_OVERRIDE") {
++        let candidate = raw.trim().trim_start_matches(['v', 'V']);
++        let valid = !candidate.is_empty()
++            && candidate.as_bytes()[0].is_ascii_digit()
++            && candidate.contains('.')
++            && candidate
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
++        if valid {
++            return candidate.to_owned();
++        }
++    }
++    String::from(env!("CARGO_PKG_VERSION"))
++}
++
+ fn commit_hash() -> Option<String> {
+     Command::new("git")
+         .args(["rev-parse", "--short", "HEAD"])
 diff --git a/pebrel_app/src/ai_hook/local/codex_hooks.rs b/pebrel_app/src/ai_hook/local/codex_hooks.rs
 index 76cf4ce..c8de999 100644
 --- a/pebrel_app/src/ai_hook/local/codex_hooks.rs
@@ -248,6 +342,19 @@ index 8b807c5..1f685a5 100644
                      use std::io::{Seek as _, Write as _};
                      file.write_all(script).ok()?;
                      file.rewind().ok()?;
+diff --git a/pebrel_app/src/config/lua/runtime.rs b/pebrel_app/src/config/lua/runtime.rs
+index cb7df23..3d241e0 100644
+--- a/pebrel_app/src/config/lua/runtime.rs
++++ b/pebrel_app/src/config/lua/runtime.rs
+@@ -82,7 +82,7 @@ impl LuaRuntime {
+                 .transpose()?
+                 .unwrap_or_default(),
+         )?;
+-        module.set("version", env!("CARGO_PKG_VERSION"))?;
++        module.set("version", env!("PEBREL_PKG_VERSION"))?;
+         module.set("target_triple", option_env!("TARGET").unwrap_or("unknown"))?;
+ 
+         let platform = self.lua.create_table()?;
 diff --git a/pebrel_app/src/config/source.rs b/pebrel_app/src/config/source.rs
 index 364c13c..809e4b6 100644
 --- a/pebrel_app/src/config/source.rs
@@ -267,28 +374,128 @@ index 364c13c..809e4b6 100644
      }
  
 diff --git a/pebrel_app/src/display/command_completion.rs b/pebrel_app/src/display/command_completion.rs
-index 211d4cc..581d763 100644
+index 211d4cc..932c7eb 100644
 --- a/pebrel_app/src/display/command_completion.rs
 +++ b/pebrel_app/src/display/command_completion.rs
-@@ -142,6 +142,18 @@ fn nebula_collect_commands() -> Vec<String> {
+@@ -139,8 +139,118 @@ fn nebula_collect_commands() -> Vec<String> {
+ /// PowerShell cmdlets, functions and aliases do not appear on PATH. Collect
+ /// them once without loading the user's profile; failures simply leave PATH
+ /// commands as the available completion source.
++///
++/// In portable mode, avoid spawning `powershell.exe` altogether: Windows
++/// PowerShell 5.1 writes `StartupProfileData-NonInteractive` using the Win32
++/// Known Folder API (`FOLDERID_LocalAppData`), which ignores `$env:LOCALAPPDATA`.
++/// Return a static list of common PowerShell cmdlets and aliases instead.
  #[cfg(windows)]
  fn nebula_powershell_commands() -> Vec<String> {
-     let mut command = std::process::Command::new("powershell");
 +    if pebrel_settings::is_portable_mode() {
-+        let probe_tmp = pebrel_settings::temp_dir();
-+        let probe_local = probe_tmp.join("ps-probe-local");
-+        let probe_roaming = probe_tmp.join("ps-probe-roaming");
-+        let _ = std::fs::create_dir_all(&probe_local);
-+        let _ = std::fs::create_dir_all(&probe_roaming);
-+        command
-+            .env("LOCALAPPDATA", &probe_local)
-+            .env("APPDATA", &probe_roaming)
-+            .env("TEMP", &probe_tmp)
-+            .env("TMP", &probe_tmp);
++        const PORTABLE_POWERSHELL_COMMANDS: &[&str] = &[
++            "Add-Content",
++            "Clear-Host",
++            "Compress-Archive",
++            "ConvertFrom-Json",
++            "ConvertTo-Json",
++            "Copy-Item",
++            "Expand-Archive",
++            "Export-Csv",
++            "ForEach-Object",
++            "Format-List",
++            "Format-Table",
++            "Get-Acl",
++            "Get-Alias",
++            "Get-ChildItem",
++            "Get-Command",
++            "Get-Content",
++            "Get-Date",
++            "Get-ExecutionPolicy",
++            "Get-FileHash",
++            "Get-Help",
++            "Get-History",
++            "Get-Item",
++            "Get-Location",
++            "Get-Member",
++            "Get-Module",
++            "Get-Process",
++            "Get-Service",
++            "Get-Variable",
++            "Group-Object",
++            "Import-Csv",
++            "Import-Module",
++            "Invoke-Expression",
++            "Invoke-RestMethod",
++            "Invoke-WebRequest",
++            "Measure-Object",
++            "Move-Item",
++            "New-Item",
++            "Out-File",
++            "Out-String",
++            "Pop-Location",
++            "Push-Location",
++            "Remove-Item",
++            "Rename-Item",
++            "Resolve-Path",
++            "Restart-Service",
++            "Select-Object",
++            "Select-String",
++            "Set-Alias",
++            "Set-Content",
++            "Set-ExecutionPolicy",
++            "Set-Location",
++            "Set-Variable",
++            "Sort-Object",
++            "Start-Process",
++            "Start-Service",
++            "Stop-Process",
++            "Stop-Service",
++            "Test-NetConnection",
++            "Test-Path",
++            "Where-Object",
++            "Write-Host",
++            "Write-Output",
++            "cat",
++            "cd",
++            "clear",
++            "cls",
++            "cp",
++            "dir",
++            "echo",
++            "fl",
++            "foreach",
++            "ft",
++            "gc",
++            "gci",
++            "gi",
++            "gl",
++            "h",
++            "history",
++            "iex",
++            "irm",
++            "iwr",
++            "kill",
++            "ls",
++            "man",
++            "mv",
++            "ni",
++            "popd",
++            "ps",
++            "pushd",
++            "pwd",
++            "ri",
++            "rm",
++            "saps",
++            "sc",
++            "select",
++            "sl",
++            "sls",
++            "sort",
++            "where",
++        ];
++        return PORTABLE_POWERSHELL_COMMANDS.iter().map(|cmd| (*cmd).to_owned()).collect();
 +    }
++
+     let mut command = std::process::Command::new("powershell");
      command.args([
          "-NoProfile",
-         "-NonInteractive",
 diff --git a/pebrel_app/src/display/ui/theme.rs b/pebrel_app/src/display/ui/theme.rs
 index f5024ef..4011129 100644
 --- a/pebrel_app/src/display/ui/theme.rs
@@ -330,6 +537,41 @@ index 3ed47a1..436fa42 100644
      if std::fs::create_dir_all(&cache).is_err() {
          return url.to_owned();
      }
+diff --git a/pebrel_app/src/gpui_shell/settings_pane/about.rs b/pebrel_app/src/gpui_shell/settings_pane/about.rs
+index 9ef35c1..ebc1e5e 100644
+--- a/pebrel_app/src/gpui_shell/settings_pane/about.rs
++++ b/pebrel_app/src/gpui_shell/settings_pane/about.rs
+@@ -82,7 +82,7 @@ impl SettingsPane {
+         let dark = theme.is_dark();
+         let cached_update = crate::update_download::cached_asset().filter(|asset| {
+             !managed
+-                && (crate::update_check::is_newer(&asset.version, env!("CARGO_PKG_VERSION"))
++                && (crate::update_check::is_newer(&asset.version, env!("PEBREL_PKG_VERSION"))
+                     || matches!(
+                         crate::update_download::status(asset),
+                         crate::update_download::DownloadStatus::InstallFailed(_)
+@@ -187,7 +187,7 @@ impl SettingsPane {
+                                     div()
+                                         .text_size(px(base_px * 0.88))
+                                         .text_color(muted)
+-                                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
++                                        .child(format!("v{}", env!("PEBREL_PKG_VERSION"))),
+                                 )
+                                 .child(status_badge),
+                         ),
+diff --git a/pebrel_app/src/gpui_shell/settings_pane/navigation.rs b/pebrel_app/src/gpui_shell/settings_pane/navigation.rs
+index 9d663ce..109bc61 100644
+--- a/pebrel_app/src/gpui_shell/settings_pane/navigation.rs
++++ b/pebrel_app/src/gpui_shell/settings_pane/navigation.rs
+@@ -269,7 +269,7 @@ pub(super) fn query_component(value: &str) -> String {
+ /// GitHub issue form 预填合同：模板、版本、平台、安装来源
+ /// 和诊断摘要都来自当前运行实例，用户只需补充复现步骤与实际表现。
+ pub(super) fn issue_url() -> String {
+-    let version = env!("CARGO_PKG_VERSION");
++    let version = env!("PEBREL_PKG_VERSION");
+     let platform = match std::env::consts::OS {
+         "windows" => "Windows",
+         "macos" => "macOS",
 diff --git a/pebrel_app/src/logging.rs b/pebrel_app/src/logging.rs
 index 47c5db2..96315a5 100644
 --- a/pebrel_app/src/logging.rs
@@ -824,10 +1066,161 @@ index cf3125e..6688ea3 100644
      copy_verified(
          &mut response.body_mut().as_reader(),
          file.as_file_mut(),
+diff --git a/pebrel_app/src/update_check.rs b/pebrel_app/src/update_check.rs
+index c5a67c1..1f8087e 100644
+--- a/pebrel_app/src/update_check.rs
++++ b/pebrel_app/src/update_check.rs
+@@ -104,7 +104,7 @@ enum UpdateDelivery {
+ impl UpdateCheckResult {
+     pub(crate) fn from_cached(asset: UpdateAsset) -> Self {
+         Self {
+-            current: env!("CARGO_PKG_VERSION").into(),
++            current: env!("PEBREL_PKG_VERSION").into(),
+             latest: asset.version.clone(),
+             update_available: true,
+             delivery: UpdateDelivery::InApp(asset),
+@@ -119,7 +119,7 @@ impl UpdateCheckResult {
+             release.asset.map_or(UpdateDelivery::ReleasesPage, UpdateDelivery::InApp)
+         };
+         Ok(Self {
+-            current: env!("CARGO_PKG_VERSION").into(),
++            current: env!("PEBREL_PKG_VERSION").into(),
+             latest: release.version,
+             update_available,
+             delivery,
+@@ -196,7 +196,7 @@ pub fn spawn_once(proxy: EventLoopProxy<Event>) {
+             },
+         };
+         let latest = release.version;
+-        let current = env!("CARGO_PKG_VERSION");
++        let current = env!("PEBREL_PKG_VERSION");
+         if !is_newer(&latest, current) {
+             log::debug!("update-check: v{current} is current (latest v{latest})");
+             return;
+@@ -470,7 +470,7 @@ pub(crate) fn can_install_version(latest: &str) -> Result<bool, String> {
+     let rehearsal = false;
+     #[cfg(feature = "update-test-source")]
+     let rehearsal = rehearsal || test_source::origin()?.is_some();
+-    Ok(version_is_installable(latest, env!("CARGO_PKG_VERSION"), rehearsal))
++    Ok(version_is_installable(latest, env!("PEBREL_PKG_VERSION"), rehearsal))
+ }
+ 
+ fn version_is_installable(latest: &str, current: &str, rehearsal: bool) -> bool {
+diff --git a/pebrel_app/src/update_download/handoff.rs b/pebrel_app/src/update_download/handoff.rs
+index 201f4a6..c780c98 100644
+--- a/pebrel_app/src/update_download/handoff.rs
++++ b/pebrel_app/src/update_download/handoff.rs
+@@ -159,7 +159,7 @@ pub(crate) fn prepare(asset: &UpdateAsset) -> Result<PreparedUpdate, String> {
+         sha256: asset.sha256.clone().ok_or("Missing package digest")?,
+         bytes: std::fs::metadata(installer).map_err(|error| error.to_string())?.len(),
+         version: asset.version.clone(),
+-        original_version: env!("CARGO_PKG_VERSION").into(),
++        original_version: env!("PEBREL_PKG_VERSION").into(),
+         guard_path: base.with_extension("nebula-lock"),
+         participants: vec![Participant { pid: std::process::id(), created: created.to_string() }],
+     };
+@@ -250,7 +250,7 @@ fn restore_candidate(path: &Path) -> Option<(PathBuf, Vec<Session>)> {
+         return None;
+     }
+     let result: serde_json::Value = read_json(&directory.join("result.json"))?;
+-    let current_version = env!("CARGO_PKG_VERSION");
++    let current_version = env!("PEBREL_PKG_VERSION");
+     let succeeded = result["success"] == true && plan.version == current_version;
+     let recovered_original = result["success"] == false
+         && result["recovered_original"] == true
+diff --git a/pebrel_app/src/update_download/handoff/macos/tests.rs b/pebrel_app/src/update_download/handoff/macos/tests.rs
+index b388f37..5139949 100644
+--- a/pebrel_app/src/update_download/handoff/macos/tests.rs
++++ b/pebrel_app/src/update_download/handoff/macos/tests.rs
+@@ -79,7 +79,7 @@ impl Fixture {
+         let directory = config.join("updates/handoffs").join(&transaction);
+         fs::create_dir_all(&directory).unwrap();
+         let version = "99.0.0";
+-        app(&installation, env!("CARGO_PKG_VERSION"), false);
++        app(&installation, env!("PEBREL_PKG_VERSION"), false);
+         let source = path.join("image");
+         fs::create_dir(&source).unwrap();
+         app(&source.join("Pebrel.app"), version, fails);
+@@ -127,7 +127,7 @@ impl Fixture {
+             installer,
+             sha256: hash,
+             version: version.into(),
+-            original_version: env!("CARGO_PKG_VERSION").into(),
++            original_version: env!("PEBREL_PKG_VERSION").into(),
+             participants: vec![Participant { pid: old.id(), created: created.to_string() }],
+         };
+         fs::copy(binary, directory.join("handoff")).unwrap();
+@@ -237,7 +237,7 @@ fn native_macos_update_installs_cancels_rejects_and_rolls_back() {
+             let _ = child.kill();
+             let _ = child.wait();
+         }
+-        let expected = if case == "success" { "99.0.0" } else { env!("CARGO_PKG_VERSION") };
++        let expected = if case == "success" { "99.0.0" } else { env!("PEBREL_PKG_VERSION") };
+         assert_eq!(
+             native::property(&fixture.plan.installation, "CFBundleShortVersionString").unwrap(),
+             expected,
+@@ -250,7 +250,7 @@ fn native_macos_update_installs_cancels_rejects_and_rolls_back() {
+                 .parent()
+                 .unwrap()
+                 .join(".pebrel-update-native-acceptance.app");
+-            native::verify_bundle(&backup, env!("CARGO_PKG_VERSION")).unwrap();
++            native::verify_bundle(&backup, env!("PEBREL_PKG_VERSION")).unwrap();
+             assert!(
+                 fs::read_to_string(fixture.plan.config_directory.join("launched.txt"))
+                     .unwrap()
+diff --git a/pebrel_app/src/update_download/handoff/tests.rs b/pebrel_app/src/update_download/handoff/tests.rs
+index b0364e3..db5c1d3 100644
+--- a/pebrel_app/src/update_download/handoff/tests.rs
++++ b/pebrel_app/src/update_download/handoff/tests.rs
+@@ -38,7 +38,7 @@ fn update_restore_tickets_cover_success_rollback_and_acknowledgement() {
+     let directory = super::super::state_directory("handoffs/restore-test").unwrap();
+     std::fs::create_dir_all(&directory).unwrap();
+     let executable = canonical(&std::env::current_exe().unwrap()).unwrap();
+-    let version = env!("CARGO_PKG_VERSION").to_owned();
++    let version = env!("PEBREL_PKG_VERSION").to_owned();
+     let mut plan = Plan {
+         schema: 1,
+         elevated: crate::platform::elevation::is_elevated().unwrap(),
+@@ -71,7 +71,7 @@ fn update_restore_tickets_cover_success_rollback_and_acknowledgement() {
+     .unwrap();
+     save("workspace.json", serde_json::to_value(vec![Session::new(0, Vec::new())]).unwrap());
+     for recovered in [false, true] {
+-        plan.version = if recovered { "99.0.0".into() } else { env!("CARGO_PKG_VERSION").into() };
++        plan.version = if recovered { "99.0.0".into() } else { env!("PEBREL_PKG_VERSION").into() };
+         save("plan.json", serde_json::to_value(&plan).unwrap());
+         save(
+             "result.json",
+@@ -115,7 +115,7 @@ fn update_restore_tickets_cover_success_rollback_and_acknowledgement() {
+     plan.original_version = "0.0.0".into();
+     save("plan.json", serde_json::to_value(&plan).unwrap());
+     assert!(restore_ticket().is_none(), "rollback must match the running original version");
+-    plan.original_version = env!("CARGO_PKG_VERSION").into();
++    plan.original_version = env!("PEBREL_PKG_VERSION").into();
+     save("plan.json", serde_json::to_value(&plan).unwrap());
+     assert_eq!(restore_ticket_from(&directory.join("plan.json")).unwrap().len(), 1);
+     assert!(!acknowledge_restore(3), "unrelated windows do not acknowledge the ticket");
+@@ -148,7 +148,7 @@ fn scheduled_snapshot_scope() {
+     crate::session::save_to(&crate::display::nebula_data_dir().join("session.json"), &ordinary)
+         .unwrap();
+     let update_root = super::super::state_directory("").unwrap();
+-    let version = env!("CARGO_PKG_VERSION");
++    let version = env!("PEBREL_PKG_VERSION");
+     let name = crate::update_check::assets::native_names(version)[0].clone();
+     let asset = UpdateAsset {
+         version: version.into(),
 diff --git a/pebrel_app/src/window_context/welcome.rs b/pebrel_app/src/window_context/welcome.rs
-index dcb3c4c..bd069fc 100644
+index dcb3c4c..72d7799 100644
 --- a/pebrel_app/src/window_context/welcome.rs
 +++ b/pebrel_app/src/window_context/welcome.rs
+@@ -46,7 +46,7 @@ fn nebula_fastfetch_text(narrow: bool) -> String {
+         String::new(),
+         format!(
+             "{icon}\u{f02b}{reset}  {dim}Version:{reset} {green}{}{reset}",
+-            env!("CARGO_PKG_VERSION")
++            env!("PEBREL_PKG_VERSION")
+         ),
+         format!(
+             "{icon}\u{f09b}{reset}  {dim}GitHub:{reset} {cyan}https://github.com/Kuddev/pebrel{reset}"
 @@ -174,7 +174,7 @@ fn nebula_fastfetch_script_path(narrow: bool) -> Option<std::path::PathBuf> {
      } else {
          (&WIDE, "nebula_fastfetch_intro.ps1")
